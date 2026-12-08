@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""
+Sparse variational Gaussian process regression (GPyTorch, optional).
+
+A GP approximated with a set of learned inducing points, trained by
+stochastic variational inference in minibatches. It keeps a GP's calibrated
+uncertainty for datasets too large for an exact GP, and runs on a GPU.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import warnings
+from typing import Optional
+
+import numpy as np
+import torch
+
+from .base import EmulatorWarning, Regressor, register_algorithm
+from .neural import resolve_device
+
+
+def _require_gpytorch():
+    try:
+        with warnings.catch_warnings():
+            # GPyTorch's dependencies use torch.jit.script, which PyTorch now flags as deprecated
+            warnings.filterwarnings("ignore", message=".*torch.jit.script.*", category=FutureWarning)
+            import gpytorch
+    except ImportError:
+        raise ImportError(
+            "The 'sparse_gp' algorithm needs the optional GPyTorch package: pip install gpytorch"
+        ) from None
+    return gpytorch
+
+
+def _build_model(gpytorch, inducing_points, nu):
+    class _SVGP(gpytorch.models.ApproximateGP):
+        def __init__(self, inducing):
+            distribution = gpytorch.variational.CholeskyVariationalDistribution(inducing.shape[0])
+            strategy = gpytorch.variational.VariationalStrategy(
+                self, inducing, distribution, learn_inducing_locations=True)
+            super().__init__(strategy)
+            self.mean_module = gpytorch.means.ConstantMean()
+            self.covar_module = gpytorch.kernels.ScaleKernel(
+                gpytorch.kernels.MaternKernel(nu=nu, ard_num_dims=inducing.shape[1]))
+
+        def forward(self, x):
+            return gpytorch.distributions.MultivariateNormal(self.mean_module(x), self.covar_module(x))
+
+    return _SVGP(inducing_points)
+
+
+@register_algorithm("regressor", "sparse_gp")
+class SparseGPRegressor(Regressor):
+    """
+    Sparse variational GP per output (GPyTorch), Matern kernel with one length
+    scale per input. Predictions report the latent function's variance (no
+    observation noise, since the simulator data are noise-free); a small
+    likelihood noise is still needed for training.
+
+    Warning raised on construction: its accuracy depends on the number of
+    inducing points, and it needs the optional GPyTorch package.
+
+    Parameters
+    ----------
+    num_inducing : int
+        Inducing points per output (capped at the number of training points).
+        Default 256.
+    nu : float
+        Matern smoothness (0.5, 1.5 or 2.5). Default 2.5.
+    learning_rate, epochs, batch_size :
+        Adam training settings. Defaults 0.01, 300, 1024.
+    min_noise : float
+        Lower bound on the training likelihood noise variance. Default 1e-6.
+    device : str
+        "auto", "cpu", "cuda" or "cuda:<index>".
+    """
+
+    deterministic = True
+
+    def __init__(self, num_inducing: int = 256, nu: float = 2.5, learning_rate: float = 0.01, epochs: int = 300,
+                 batch_size: int = 1024, min_noise: float = 1e-6, device="auto",
+                 random_state: Optional[int] = None):
+        super().__init__(random_state)
+        _require_gpytorch()
+        if nu not in (0.5, 1.5, 2.5):
+            raise ValueError("nu must be 0.5, 1.5 or 2.5 for the sparse GP.")
+        self.num_inducing, self.nu, self.learning_rate = int(num_inducing), float(nu), float(learning_rate)
+        self.epochs, self.batch_size, self.min_noise = int(epochs), int(batch_size), float(min_noise)
+        self.device_option = device if isinstance(device, str) or device is None else str(device)
+        warnings.warn("The sparse GP's accuracy depends on the number of inducing points (num_inducing); check it "
+                      "against validation data.", EmulatorWarning, stacklevel=2)
+        self.models, self.likelihoods, self.inducing_counts = [], [], []
+
+    @property
+    def device(self):
+        return resolve_device(self.device_option)
+
+    def get_options(self):
+        return {"num_inducing": self.num_inducing, "nu": self.nu, "learning_rate": self.learning_rate,
+                "epochs": self.epochs, "batch_size": self.batch_size, "min_noise": self.min_noise,
+                "device": self.device_option, "random_state": self.random_state}
+
+    def _new_likelihood(self, gpytorch):
+        likelihood = gpytorch.likelihoods.GaussianLikelihood(
+            noise_constraint=gpytorch.constraints.GreaterThan(self.min_noise))
+        likelihood.noise = max(1e-4, 10 * self.min_noise)
+        return likelihood
+
+    def _fit(self, X, Y, X_val, Y_val, groups):
+        gpytorch = _require_gpytorch()
+        rng = self._rng()
+        seed = int(np.random.SeedSequence(self.random_state).generate_state(1)[0])
+        self.models, self.likelihoods, self.inducing_counts = [], [], []
+        devices = [self.device] if self.device.type == "cuda" else []
+        with torch.random.fork_rng(devices=devices):
+            torch.manual_seed(seed % (2 ** 63))
+            for k in range(Y.shape[1]):
+                ok = ~np.isnan(Y[:, k])
+                x = torch.as_tensor(X[ok], dtype=torch.float32, device=self.device)
+                y = torch.as_tensor(Y[ok, k], dtype=torch.float32, device=self.device)
+                m = min(self.num_inducing, x.shape[0])
+                inducing = x[torch.as_tensor(rng.choice(x.shape[0], m, replace=False), device=self.device)].clone()
+                model = _build_model(gpytorch, inducing, self.nu).to(self.device)
+                likelihood = self._new_likelihood(gpytorch).to(self.device)
+                model.train(), likelihood.train()
+                optimizer = torch.optim.Adam(list(model.parameters()) + list(likelihood.parameters()),
+                                             lr=self.learning_rate)
+                elbo = gpytorch.mlls.VariationalELBO(likelihood, model, num_data=x.shape[0])
+                batch = min(self.batch_size, x.shape[0])
+                for _ in range(self.epochs):
+                    order = torch.randperm(x.shape[0], device=self.device)
+                    for start in range(0, x.shape[0], batch):
+                        idx = order[start:start + batch]
+                        optimizer.zero_grad(set_to_none=True)
+                        loss = -elbo(model(x[idx]), y[idx])
+                        loss.backward()
+                        optimizer.step()
+                model.eval(), likelihood.eval()
+                self.models.append(model)
+                self.likelihoods.append(likelihood)
+                self.inducing_counts.append(m)
+
+    def predict_moments(self, X):
+        gpytorch = _require_gpytorch()
+        X = self._check_predict_input(X)
+        means, variances = [], []
+        with torch.no_grad(), gpytorch.settings.fast_pred_var():
+            for model in self.models:
+                out_mean, out_var = [], []
+                for start in range(0, X.shape[0], 65_536):
+                    x = torch.as_tensor(X[start:start + 65_536], dtype=torch.float32, device=self.device)
+                    latent = model(x)  # the latent function, without likelihood noise
+                    out_mean.append(latent.mean.cpu().numpy())
+                    out_var.append(latent.variance.clamp(min=0).cpu().numpy())
+                means.append(np.concatenate(out_mean))
+                variances.append(np.concatenate(out_var))
+        return np.column_stack(means).astype(float), np.column_stack(variances).astype(float)
+
+    def _state_info(self):
+        return {**Regressor._state_info(self), "inducing_counts": self.inducing_counts}
+
+    def _save_state(self, directory):
+        for k, (model, likelihood) in enumerate(zip(self.models, self.likelihoods)):
+            torch.save(model.state_dict(), os.path.join(directory, f"model_{k}.pt"))
+            torch.save(likelihood.state_dict(), os.path.join(directory, f"likelihood_{k}.pt"))
+
+    def _load_state(self, directory, info):
+        gpytorch = _require_gpytorch()
+        self._restore_shape(info)
+        self.inducing_counts = [int(m) for m in info["inducing_counts"]]
+        self.models, self.likelihoods = [], []
+        for k, m in enumerate(self.inducing_counts):
+            model = _build_model(gpytorch, torch.zeros(m, self.n_inputs), self.nu).to(self.device)
+            model.load_state_dict(torch.load(os.path.join(directory, f"model_{k}.pt"),
+                                             map_location=self.device, weights_only=True))
+            likelihood = self._new_likelihood(gpytorch).to(self.device)
+            likelihood.load_state_dict(torch.load(os.path.join(directory, f"likelihood_{k}.pt"),
+                                                  map_location=self.device, weights_only=True))
+            model.eval(), likelihood.eval()
+            self.models.append(model)
+            self.likelihoods.append(likelihood)
