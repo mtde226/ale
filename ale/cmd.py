@@ -359,6 +359,9 @@ class CMDLikelihood:
         self.n_stars = int(n_stars)
         self._error_draws = self.rng.standard_normal((self.n_error_draws, self.n_stars, 2))
         self._uniforms = self.rng.random((self.n_stars, len(emulator.inputs)))
+        # one seed for every emulator evaluation, so realisation r is the same function of theta at every phi
+        # (common random numbers); a new seed per call would make "marginalise" and "plugin" noisy in phi
+        self._view_seed = int(self.rng.integers(2 ** 31))
         self.proposal, self.proposal_phi = proposal, proposal_phi or {}
         self.last_n_eff = None
         if path == "reweight":
@@ -376,7 +379,7 @@ class CMDLikelihood:
         """(R, n, C', 2) CMD positions and (R, n, C') weights per realisation (and class, if marginalised)."""
         from .active.view import ensemble_view
         R = self.n_realisations
-        view = ensemble_view(self.emulator, theta, max(R, 1), int(self.rng.integers(2 ** 31)),
+        view = ensemble_view(self.emulator, theta, max(R, 1), self._view_seed,
                              class_samples=False, experts=self.classes == "marginalised")
         outputs = self.emulator.outputs.regression_outputs
         if self.emulator_error == "none":
@@ -522,7 +525,8 @@ class CMDLikelihood:
         """
         -2 ln PLR = 2 sum_b [lambda_b - n_b + n_b ln(n_b / lambda_b)] (Dolphin
         2002), with lambda_b = N_obs P_b for the multinomial (and the fitted
-        Lambda for Poisson), at the emulator mean (first realisation).
+        Lambda for Poisson), with P_b averaged over the emulator realisations
+        (the emulator mean when emulator_error="none").
         """
         P = self._contaminated(self.cell_probabilities(phi), phi).mean(axis=0)
         lam = (self.N_obs if self.kind == "multinomial" else self._total(phi)) * P

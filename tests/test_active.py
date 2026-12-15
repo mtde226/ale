@@ -608,3 +608,20 @@ def test_ingest_accepts_empty_results():
     record = al.ingest(oracle(batch, fail_above=0.0))   # every run fails: no rows at all
     assert record["n_failed"] == len(batch) and record["rows_added"] == 0
     assert len(al.retry_queue) == len(batch)
+
+
+def test_candidate_chain_score_fixed_within_round():
+    # BALD with an MC-dropout network classifier: the chain's target at a point is the same on every call
+    nn = ModelSpec("neural_network", n_members=2, options={"hidden": [16], "dropout": 0.2, "max_epochs": 20,
+                                                           "device": "cpu"})
+    em = Emulator(INPUTS, OUTPUTS, run_id="run", regressor=RF, classifier=nn, component_options={"min_runs": 5},
+                  random_state=0)
+    al = ActiveLearning(em, thresholds=Thresholds({"logL": 0.02, "R": 0.01}, OUTPUTS), n_walkers=16, burn_in=5,
+                        chain_steps=5, candidate_pool=100, n_references=40, n_samples=30, batch_size=10,
+                        seed_size=30, oracle=None, random_state=1)
+    al.ingest(oracle(al.propose_batch()))
+    parts = al._candidate_parts()
+    unit = np.random.default_rng(0).random((8, 2))
+    a, b = parts(unit), parts(unit)
+    np.testing.assert_array_equal(a[0], b[0])
+    np.testing.assert_array_equal(a[1], b[1])

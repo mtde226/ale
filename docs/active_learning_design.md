@@ -6,7 +6,7 @@ Notation used throughout:
 - θ — a parameter vector in the emulator's input space (MESA inputs plus age).
 - ℓ — index over emulated outputs (e.g. L, T_eff, R).
 - k — index over classes; K — number of classes.
-- s = 1…S — index over the S coherent emulator realisations (S = 30 ensemble members × 20 shared-mask dropout passes = 600 by default). A realisation is one fixed network applied to every point.
+- s = 1…S — index over the S coherent emulator realisations (S = 30 ensemble members × 20 shared-mask dropout passes = 600 by default). A realisation is one fixed function applied to every point: one network (neural networks), one tree (random forests) or one pathwise posterior sample (Gaussian processes; see necessary reading NR-43).
 - f_s(θ) — the value of realisation s at θ.
 - μ(θ), σ_em(θ) — emulator predictive mean and calibrated standard deviation.
 - σ_obs,ℓ — observational standard deviation of output ℓ.
@@ -77,7 +77,7 @@ a_ALC(θ̃) = (1/M) Σ_m Σ_ℓ ω_ℓ ΔV_ℓ(θ_m; θ̃) / σ²_obs,ℓ
 ΔV_ℓ(θ_m; θ̃) ≈ Cov_s[f_s,ℓ(θ_m), f_s,ℓ(θ̃)]² / (Var_s[f_s,ℓ(θ̃)] + σ²_n)
 
 - θ̃ — candidate; ω_ℓ — output weight (Section 4); σ²_n — simulator noise variance (≈ 0 for MESA).
-- Cov_s, Var_s — sample covariance/variance over the S realisations (requires shared dropout masks).
+- Cov_s, Var_s — sample covariance/variance over the S realisations (requires coherent realisations: shared dropout masks, trees or pathwise GP samples).
 - Linear-Gaussian (ensemble-Kalman-style) approximation; reliable as a ranking, not as a forecast of post-retraining error.
 - Diagnostic recorded each round: predicted vs realised variance reduction.
 

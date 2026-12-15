@@ -140,7 +140,7 @@ class Observations:
             out[ok, col] = -0.5 * (z ** 2).sum(axis=1) - 0.5 * (logdet + K * math.log(2 * math.pi))
         return out
 
-    def log_likelihood_samples(self, samples, extra_cov=None) -> np.ndarray:
+    def log_likelihood_samples(self, samples) -> np.ndarray:
         """
         (S, n, J) log-likelihood of each object under each realisation s
         (its value as the prediction, Sigma_obs only): for EI/PI and Thompson

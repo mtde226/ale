@@ -125,3 +125,31 @@ def test_contamination_fit_bounds(emulator):
     obs = observed(n=500)
     lik = CMDLikelihood(cells_for(obs), obs, emulator, population(), mags, emulator_error="none", n_stars=5000)
     assert lik.log_likelihood({"alpha": 2.35, "mu_age": 0.5, "contamination": 1.5}) == -np.inf
+
+
+@pytest.fixture(scope="module")
+def dropout_emulator():
+    # a small MC-dropout network: its realisations depend on the seed (random-forest trees do not)
+    rng = np.random.default_rng(4)
+    m = np.exp(rng.uniform(np.log(0.5), np.log(3.0), 300))
+    a = rng.uniform(0.1, 1.0, 300)
+    c, g = truth(m, a)
+    nn = ModelSpec("neural_network", n_members=2, options={"hidden": [16], "dropout": 0.2, "max_epochs": 30,
+                                                           "device": "cpu"})
+    em = Emulator(INPUTS, OUTPUTS, run_id="run", regressor=nn, classifier=None, component_options={"min_runs": 5},
+                  random_state=0)
+    em.add_data(pd.DataFrame({"mass": m, "age": a, "colour": c, "mag": g, "run": [f"r{i}" for i in range(300)]}))
+    em.train()
+    return em
+
+
+@pytest.mark.parametrize("treatment", ["marginalise", "plugin"])
+def test_fresh_path_realisations_fixed_across_calls(dropout_emulator, treatment):
+    # the same phi gives the same value on every call: the realisations are fixed functions of theta
+    obs = observed(n=500)
+    lik = CMDLikelihood(cells_for(obs), obs, dropout_emulator, population(), mags, emulator_error=treatment,
+                        path="fresh", n_stars=2000, n_realisations=5, contamination=0.01)
+    phi = {"alpha": 2.35, "mu_age": 0.5}
+    first = lik.log_likelihood(phi)
+    lik.log_likelihood({"alpha": 2.0, "mu_age": 0.4})
+    assert lik.log_likelihood(phi) == first

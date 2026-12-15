@@ -11,6 +11,7 @@ code when loading: only load files you trust.
 
 from __future__ import annotations
 
+import math
 import os
 import warnings
 from typing import Optional
@@ -18,6 +19,7 @@ from typing import Optional
 import joblib
 import numpy as np
 
+from . import pathwise
 from .base import Classifier, EmulatorWarning, Regressor, register_algorithm
 
 
@@ -188,6 +190,10 @@ class GaussianProcessRegressor(_PerOutputMixin, Regressor):
     Warning raised when fitting more than ``max_points`` rows: memory grows as
     n^2 and time as n^3 (consider "sparse_gp").
 
+    Realisations (predict_samples) are pathwise posterior samples (see
+    algorithms.pathwise): each is one fixed function of the inputs, so they
+    are coherent across points, batches and calls with the same seed.
+
     Parameters
     ----------
     nu : float
@@ -202,22 +208,29 @@ class GaussianProcessRegressor(_PerOutputMixin, Regressor):
         Extra random restarts of the hyperparameter fit. Default 2.
     max_points : int
         Size above which fitting warns. Default 2000.
+    n_features : int
+        Random Fourier features in each realisation's prior draw. Default 1024.
     """
 
     deterministic = True
 
     def __init__(self, nu: float = 2.5, length_scale: float = 0.3, jitter: float = 1e-8, noise: str = "fixed",
-                 n_restarts_optimizer: int = 2, max_points: int = 2000, random_state: Optional[int] = None):
+                 n_restarts_optimizer: int = 2, max_points: int = 2000, n_features: int = 1024,
+                 random_state: Optional[int] = None):
         super().__init__(random_state)
         if noise not in ("fixed", "fit"):
             raise ValueError("noise must be 'fixed' or 'fit'.")
+        if int(n_features) < 1:
+            raise ValueError("n_features must be at least 1.")
         self.nu, self.length_scale, self.jitter, self.noise = float(nu), float(length_scale), float(jitter), noise
         self.n_restarts_optimizer, self.max_points = int(n_restarts_optimizer), int(max_points)
+        self.n_features = int(n_features)
+        self._paths = {}
 
     def get_options(self):
         return {"nu": self.nu, "length_scale": self.length_scale, "jitter": self.jitter, "noise": self.noise,
                 "n_restarts_optimizer": self.n_restarts_optimizer, "max_points": self.max_points,
-                "random_state": self.random_state}
+                "n_features": self.n_features, "random_state": self.random_state}
 
     def _fit(self, X, Y, X_val, Y_val, groups):
         from sklearn.gaussian_process import GaussianProcessRegressor as _GPR
@@ -225,6 +238,7 @@ class GaussianProcessRegressor(_PerOutputMixin, Regressor):
             _warn(f"Fitting an exact Gaussian process to {X.shape[0]} points (above max_points={self.max_points}): "
                   "memory grows as n^2 and time as n^3. Consider 'sparse_gp' or a neural network.")
         self.models = []
+        self._paths = {}
         for k in range(Y.shape[1]):
             ok = ~np.isnan(Y[:, k])
             model = _GPR(kernel=_gp_kernel(X.shape[1], self.nu, self.length_scale, self.noise), alpha=self.jitter,
@@ -243,6 +257,61 @@ class GaussianProcessRegressor(_PerOutputMixin, Regressor):
             means.append(mean)
             variances.append(std ** 2)
         return np.column_stack(means), np.column_stack(variances)
+
+    # Methodology [NR-43] (discussed): pathwise posterior samples, so realisations are coherent. See
+    #   docs/necessary_reading.md.
+    def _path_parts(self, k: int, seed: int, n_samples: int) -> dict:
+        """
+        Output k's realisations for this seed (cached): f~(x) = g(x) +
+        k(x, X) A^-1 (y - g(X) - e), A = K + s^2 I, e ~ N(0, s^2 I).
+        """
+        from scipy.linalg import solve_triangular
+        if not hasattr(self, "_paths"):
+            self._paths = {}
+        key = (seed, n_samples, k)
+        if key not in self._paths:
+            model = self.models[k]
+            latent = model.kernel_.k1 if self.noise == "fit" else model.kernel_      # constant * Matern
+            noise = self.jitter + (model.kernel_.k2.noise_level if self.noise == "fit" else 0.0)
+            variance = float(latent.k1.constant_value)
+            lengthscale = np.broadcast_to(np.asarray(latent.k2.length_scale, float), (self.n_inputs,)).copy()
+            nu = float(latent.k2.nu)
+            omega, phase, weights, rng = pathwise.draw_parts(seed, k, self.n_inputs, nu, self.n_features, n_samples)
+            centres = model.X_train_ / lengthscale
+            F_train = pathwise.features(centres, omega, phase, variance)
+            g = F_train @ weights
+            eps = math.sqrt(noise) * rng.standard_normal(g.shape)
+            y = np.asarray(model.y_train_, float).reshape(-1)
+            L = model.L_                                   # A = L L^T
+
+            def lower(B, L=L):                             # L^-1 B
+                return solve_triangular(L, B, lower=True)
+
+            # written with W = L^-1 k(X, x), as scikit-learn computes the variance, for accuracy:
+            # k A^-1 B = W^T (L^-1 B); the noise draw e contributes s^2 |L^-T W|^2
+            self._paths[key] = {
+                "omega": omega, "phase": phase, "weights": weights, "variance": variance,
+                "lengthscale": lengthscale, "nu": nu, "centres": centres, "offset": 0.0,
+                "chol": L, "noise": noise,
+                "coef": lower(y[:, None] - g - eps), "mean_coef": lower(y), "feature_solve": lower(F_train),
+            }
+        return self._paths[key]
+
+    def predict_samples(self, X, n_samples: int = 100, rng=None):
+        """
+        n_samples pathwise posterior realisations, shape (n_samples, n,
+        n_outputs): each one fixed function of the inputs (the same seed gives
+        the same functions in every call, whatever the batch), with marginal
+        variances equal to the GP's predictive variances (see pathwise).
+        """
+        X = self._check_predict_input(X)
+        seed = int(np.random.default_rng(rng).integers(2 ** 62))
+        mean, var = self.predict_moments(X)
+        out = np.empty((int(n_samples), X.shape[0], len(self.models)))
+        for k in range(len(self.models)):
+            out[:, :, k] = pathwise.evaluate(X, self._path_parts(k, seed, int(n_samples)), mean[:, k],
+                                             np.sqrt(var[:, k]))
+        return out
 
 
 @register_algorithm("classifier", "gaussian_process")

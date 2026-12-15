@@ -2,6 +2,8 @@
 
 Companion to the ALE code (`ale/`) and the design doc (`docs/active_learning_design.md`), compiled 19 Nov 2026.
 
+Updated 15 Dec 2026: fixes to random seeds and realisations (NR-10, NR-14, NR-23, NR-38), pathwise Gaussian-process realisations (NR-43), and Part 2 items 12–14.
+
 Every place in the code where we discussed methodology carries a comment of the form
 
     # Methodology [NR-xx] (discussed): ... See docs/necessary_reading.md.
@@ -107,6 +109,7 @@ Part 1 lists each key: where it is in the code, what was discussed or decided, a
 - **Discussed:**
   - The default is a deep ensemble with MC dropout: 30 members, dropout 0.2, 20 passes, 600 realisations.
   - In each pass the same dropout masks apply to every row ("shared masks"), so predictions don't depend on the batch and realisations are coherent across points.
+  - The masks used for prediction must also be the same on every call, so a fitted model's mean and variance are fixed functions of the input (needed for MCMC). A model built without `random_state` now draws one seed when it is constructed and keeps it (`algorithms.base`); before 15 Dec 2026 such a model drew a new seed at every prediction, so its mean changed from call to call. Different unseeded models still differ.
   - Dropout 0.1 doubled the mean error on the toy tracks. [summary]
 - **References:**
   - Gal, Y. & Ghahramani, Z. (2016). Dropout as a Bayesian approximation: representing model uncertainty in deep learning. *ICML*. https://arxiv.org/abs/1506.02142 [memory]
@@ -140,6 +143,7 @@ Part 1 lists each key: where it is in the code, what was discussed or decided, a
   - ALM is the variance at the candidate. ALC is the expected variance reduction over reference points (posterior samples), computed from the covariance of the coherent realisations under the linear-Gaussian (ensemble-Kalman) approximation.
   - ALC is the default. It is reliable as a ranking, not as a forecast of the error after retraining, so the predicted and realised reductions are recorded each round.
   - Greedy batches use the square-root ensemble update.
+  - All of these need coherent realisations: each realisation one fixed function applied to every point, the same in every call with the same seed. Neural networks (members × shared-mask passes) and random forests (trees) have such realisations naturally; Gaussian processes use pathwise samples (NR-43). Independent normal draws at each point (the `Regressor` default) are not coherent: their covariance between points is zero, so ALC and conditioning would see only noise.
 - **References:**
   - MacKay, D. J. C. (1992). Information-based objective functions for active data selection. *Neural Computation* 4(4), 590–604. https://doi.org/10.1162/neco.1992.4.4.590 [memory]
   - Cohn, D. A., Ghahramani, Z. & Jordan, M. I. (1996). Active learning with statistical models. *JAIR* 4, 129–145. https://doi.org/10.1613/jair.295 [memory]
@@ -232,11 +236,12 @@ Part 1 lists each key: where it is in the code, what was discussed or decided, a
   - Vehtari, A., Gelman, A., Simpson, D., Carpenter, B. & Bürkner, P.-C. (2021). Rank-normalization, folding, and localization: an improved R-hat. *Bayesian Analysis* 16(2), 667–718. https://doi.org/10.1214/20-BA1221 [memory]
 
 ### NR-23 Two targets: candidate chain and posterior chain
-- **Code:** `active.loop._candidate_parts`, `_chain_score`, `references`.
+- **Code:** `active.loop._candidate_parts`, `_chain_score`, `_round_seed`, `references`.
 - **Discussed:**
   - The candidate chain targets the acquisition-weighted distribution; the posterior chain targets the emulated posterior, with Σ_obs + Σ_em.
   - Two runs were chosen over importance reweighting, whose weights would be very uneven.
   - In global or threshold mode, reference points are drawn from the prior directly.
+  - Within a round, the candidate chain's classifier samples (BALD's mutual information and the class probabilities in the gate) use one seed, so the chain's target is a fixed function during the round; each round gets new masks. Before 15 Dec 2026 they were redrawn at every evaluation, which made the target noisy with an MC-dropout classifier. The seed comes from `random_state` and the round number, not from the loop's generator, so the run's other random draws are unchanged.
 - **Exploration to exploitation:** the candidate chain keeps the cheap score, which helps exploration. The likelihood exponent s_L can follow a schedule (`likelihood_schedule`): "progress" raises it from `schedule_start` (default 0, the prior) to 1 as the regression shortfall d_r falls, s_L = start + (end − start) min(1, 1/d_r); "rounds" raises it linearly; or your own function. Off by default, for experiments on toy models.
 - **References:**
   - Kandasamy, K., Schneider, J. & Póczos, B. (2017). Query efficient posterior estimation in scientific experiments via Bayesian active learning. *Artificial Intelligence* 243, 45–56. https://doi.org/10.1016/j.artint.2016.11.002 [memory]
@@ -370,6 +375,7 @@ Part 1 lists each key: where it is in the code, what was discussed or decided, a
   - The Voronoi cells come from the observed stars, so their areas are constant in φ and drop out of the likelihood.
   - Both the multinomial likelihood, Σ n_b log P_b, and the Poisson likelihood are implemented; n_b is kept per cell.
   - P_b is computed either by reweighting (default, with N_eff monitored) or by fresh draws with common random numbers.
+  - Common random numbers apply to the emulator realisations too: `CMDLikelihood` draws one seed when it is built (`_view_seed`), so realisation r is the same function of θ at every φ. Before 15 Dec 2026 the fresh path drew a new seed at every call, which made `"marginalise"` and `"plugin"` noisy in φ for seed-dependent emulators (MC-dropout networks); random forests were unaffected. `goodness_of_fit` uses P_b averaged over the realisations.
   - Photometric errors and completeness are user inputs. Distance and extinction are fixed.
   - Contamination ε can be fitted (default), taken from a control field, or fixed.
   - The emulator-error treatment is required with no default, because that decision was deferred.
@@ -406,6 +412,17 @@ Part 1 lists each key: where it is in the code, what was discussed or decided, a
 - **Discussed:** One spawned process per device; an engineering choice, with no methodology attached. [summary]
 - **References:** PyTorch multiprocessing notes. https://pytorch.org/docs/stable/notes/multiprocessing.html [memory]
 
+### NR-43 Pathwise realisations for Gaussian processes
+- **Code:** `algorithms.pathwise`; `GaussianProcessRegressor.predict_samples` and `SparseGPRegressor.predict_samples` (option `n_features`, default 1024).
+- **Discussed:**
+  - Before 15 Dec 2026, `gaussian_process` and `sparse_gp` used the default independent normal draws, so their realisations were not coherent (correlation ≈ 0 between nearly identical inputs, and dependent on the rest of the batch). ALC, conditioning, Thompson sampling and the CMD emulator-error options did not work with them; in the CMD likelihood the emulator errors averaged out over the synthetic population, so the emulator-error spread was too small.
+  - Each realisation is now a pathwise posterior sample: a prior draw with random Fourier features plus the data correction (Matheron's rule). Exact GP: f(x) = g(x) + k(x, X)(K + s²I)⁻¹(y − g(X) − ε). Sparse GP: f(x) = μ₀ + g(x) + k(x, Z)K_ZZ⁻¹(u − g(Z)), with u = Lv and v drawn from GPyTorch's whitened variational distribution. The random pieces depend only on the seed and are cached, so a seed gives the same functions in every call and batch.
+  - Variance correction (a choice made here; see Part 2, item 12): each realisation's deviation from the mean is rescaled point by point so that its variance equals the model's predictive variance. Without it, exact-GP realisations were too narrow (0.2–0.7 of the predictive variance) when the fitted length scales are long relative to the data, and more features did not help, because the posterior variance there comes from the Matérn kernel's heavy spectral tail. The scale factor is computed in closed form and is a fixed smooth function of x, so coherence is kept; marginal variances are exact and correlations between points come from the pathwise construction.
+- **References:**
+  - Wilson, J. T., Borovitskiy, V., Terenin, A., Mostowsky, P. & Deisenroth, M. P. (2020). Efficiently sampling functions from Gaussian process posteriors. *ICML*, PMLR 119, 10292–10302. https://arxiv.org/abs/2002.09309 [verified]
+  - Wilson, J. T., Borovitskiy, V., Terenin, A., Mostowsky, P. & Deisenroth, M. P. (2021). Pathwise conditioning of Gaussian processes. *JMLR* 22(105), 1–47. https://jmlr.org/papers/v22/20-1260.html [verified]
+  - Rahimi, A. & Recht, B. (2007). Random features for large-scale kernel machines. *NeurIPS* 20, 1177–1184. https://papers.nips.cc/paper/3182-random-features-for-large-scale-kernel-machines [verified]
+
 ---
 
 ## Part 2 — Deviations and assumptions in the code to review
@@ -421,6 +438,9 @@ Part 1 lists each key: where it is in the code, what was discussed or decided, a
 9. **Posterior chains per object** run one after another. They could be batched together later.
 10. **The CMD emulator-error treatment** must be chosen explicitly: there is no default.
 11. **"Brown et al. (2020)" for shared masks (NR-10)** could not be confirmed.
+12. **Variance correction of pathwise GP realisations (NR-43).** Rescaling each realisation's deviation to the predictive variance is my addition to the published method. It makes the marginal variances exact; the correlations between points remain those of the random-feature construction.
+13. **Seeds (NR-10, NR-23).** An unseeded model draws its seed at construction; the candidate chain's round seed is derived from `random_state` (0 when it is `None`) and the round number. These are my choices.
+14. **Ill-conditioned exact GPs (NR-43).** With the default `jitter = 1e-8` and very long fitted length scales, realisations change slightly with the rest of the batch: about 0.1% of the predictive std for typical points, up to a few per cent for nearly identical inputs. scikit-learn's own predictions show the same effect at about 0.1%; it comes from the conditioning of the fit. A larger jitter (e.g. 1e-6) reduces it by more than an order of magnitude; the default is unchanged.
 
 ---
 

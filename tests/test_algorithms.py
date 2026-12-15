@@ -552,3 +552,62 @@ class TestProbabilityCalibration:
             ProbabilityCalibration.fit(p, labels, "beta")
         with pytest.raises(ValueError):
             ProbabilityCalibration.fit(np.empty((0, 3)), np.empty(0, int))
+
+
+def test_unseeded_network_predictions_repeat(data):
+    # without random_state a seed is drawn once and kept: one model repeats its MC-dropout predictions,
+    # while two unseeded models still differ
+    a = make_regressor("neural_network", n_members=2, hidden=[8], max_epochs=20, device="cpu")
+    b = make_regressor("neural_network", n_members=2, hidden=[8], max_epochs=20, device="cpu")
+    assert isinstance(a.random_state, int) and a.random_state != b.random_state
+    a.fit(data["X"], data["Y"])
+    first, second = a.predict_moments(data["Xt"][:5]), a.predict_moments(data["Xt"][:5])
+    np.testing.assert_array_equal(first[0], second[0])
+    np.testing.assert_array_equal(first[1], second[1])
+
+
+# ----------------------------------------------------------------------
+# Gaussian-process realisations: pathwise samples, coherent across points and calls
+# ----------------------------------------------------------------------
+
+@pytest.mark.parametrize("name", ["gaussian_process", "sparse_gp"])
+class TestGPRealisations:
+    def test_coherent_across_points(self, name, fitted, data):
+        # each realisation is one fixed function: nearly identical inputs give nearly identical values
+        x = data["Xt"][:1]
+        pair = np.vstack([x, x + 1e-4])
+        s = fitted[name].predict_samples(pair, 300, rng=0)
+        for k in range(s.shape[2]):
+            assert np.corrcoef(s[:, :, k].T)[0, 1] > 0.99
+
+    def test_same_seed_same_functions_whatever_the_batch(self, name, fitted, data):
+        model = fitted[name]
+        points = data["Xt"][:10]
+        alone = model.predict_samples(points, 50, rng=7)
+        mixed = model.predict_samples(np.vstack([data["Xt"][150:190], points[::-1]]), 50, rng=7)[:, -10:][:, ::-1]
+        sd = np.sqrt(model.predict_moments(points)[1])
+        assert np.max(np.abs(alone - mixed) / sd) < 1e-2
+        other = model.predict_samples(points, 50, rng=8)
+        assert np.max(np.abs(alone - other) / sd) > 0.5           # another seed gives other functions
+
+    def test_marginals_match_the_predictive_moments(self, name, fitted, data):
+        model = fitted[name]
+        points = data["Xt"][:60]
+        mean, var = model.predict_moments(points)
+        s = model.predict_samples(points, 3000, rng=1)
+        assert np.median(np.abs(s.mean(axis=0) - mean) / np.sqrt(var)) < 0.05
+        ratio = s.var(axis=0) / var
+        assert 0.93 < np.median(ratio) < 1.07
+        assert np.quantile(ratio, 0.05) > 0.85 and np.quantile(ratio, 0.95) < 1.15
+
+    def test_samples_survive_save_and_load(self, name, fitted, data, tmp_path):
+        model = fitted[name]
+        loaded = load_model(model.save(tmp_path / name))
+        np.testing.assert_allclose(loaded.predict_samples(data["Xt"][:15], 20, rng=3),
+                                   model.predict_samples(data["Xt"][:15], 20, rng=3), rtol=1e-4, atol=1e-5)
+
+    def test_n_features_option(self, name):
+        options = {"device": "cpu"} if name == "sparse_gp" else {}
+        assert make_regressor(name, n_features=64, **options).get_options()["n_features"] == 64
+        with pytest.raises(ValueError, match="n_features"):
+            make_regressor(name, n_features=0, **options)

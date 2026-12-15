@@ -519,10 +519,21 @@ class ActiveLearning:
     # Targets (log densities in the unit box)
     # ==================================================================
 
-    def _predict(self, values, uncertainty=False):
+    def _predict(self, values, uncertainty=False, rng=None):
         return self.emulator.predict(values, return_std=True, return_covariance=self.observations is not None,
                                      class_uncertainty=uncertainty, distance=False, warn=False,
-                                     n_samples=min(self.settings["n_samples"], 100), coverage=self._coverage)
+                                     n_samples=min(self.settings["n_samples"], 100), coverage=self._coverage,
+                                     rng=rng)
+
+    def _round_seed(self) -> int:
+        """
+        A seed fixed for the whole round (and not drawn from self.rng, so the
+        run's other random draws are unchanged): the classifier's MC-dropout
+        samples in the candidate chain use the same masks at every step, so
+        the chain's target is a fixed function within the round.
+        """
+        base = self.settings.get("random_state")
+        return int(np.random.SeedSequence([0 if base is None else int(base), int(self.round)]).generate_state(1)[0])
 
     def _log_prior(self, values):
         return np.asarray(self.emulator.inputs.log_prior(values), float)
@@ -588,11 +599,12 @@ class ActiveLearning:
         """log_parts for the candidate chain: (s_p log prior, s_L log L + log a)."""
         e = self.exponents
         s_like = self.likelihood_exponent()
+        seed = self._round_seed()
 
         def parts(unit):
             values = self._to_values(unit)
             lp = self._log_prior(values)
-            pred = self._predict(values, uncertainty=self.settings["classification_heuristic"] == "bald")
+            pred = self._predict(values, uncertainty=self.settings["classification_heuristic"] == "bald", rng=seed)
             score = np.maximum(self._chain_score(pred), sc.SCORE_FLOOR)
             gate = self._accepted_probability(pred.probabilities)
             if gate is not None:

@@ -143,6 +143,10 @@ class _Algorithm(abc.ABC):
     deterministic = False
 
     def __init__(self, random_state: Optional[int] = None):
+        # Without a seed, draw one now and keep it: different models still differ, but one model uses the same
+        # seed for training and every prediction, so its predictions (e.g. MC-dropout means) are repeatable.
+        if random_state is None:
+            random_state = int(np.random.SeedSequence().generate_state(1)[0])
         self.random_state = random_state
         self.fitted = False
 

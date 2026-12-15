@@ -9,7 +9,6 @@ uncertainty for datasets too large for an exact GP, and runs on a GPU.
 
 from __future__ import annotations
 
-import math
 import os
 import warnings
 from typing import Optional
@@ -17,6 +16,7 @@ from typing import Optional
 import numpy as np
 import torch
 
+from . import pathwise
 from .base import EmulatorWarning, Regressor, register_algorithm
 from .neural import resolve_device
 
@@ -62,6 +62,11 @@ class SparseGPRegressor(Regressor):
     Warning raised on construction: its accuracy depends on the number of
     inducing points, and it needs the optional GPyTorch package.
 
+    Realisations (predict_samples) are pathwise samples of the variational
+    posterior (see algorithms.pathwise): each is one fixed function of the
+    inputs, so they are coherent across points, batches and calls with the
+    same seed.
+
     Parameters
     ----------
     num_inducing : int
@@ -75,12 +80,14 @@ class SparseGPRegressor(Regressor):
         Lower bound on the training likelihood noise variance. Default 1e-6.
     device : str
         "auto", "cpu", "cuda" or "cuda:<index>".
+    n_features : int
+        Random Fourier features in each realisation's prior draw. Default 1024.
     """
 
     deterministic = True
 
     def __init__(self, num_inducing: int = 256, nu: float = 2.5, learning_rate: float = 0.01, epochs: int = 300,
-                 batch_size: int = 1024, min_noise: float = 1e-6, device="auto",
+                 batch_size: int = 1024, min_noise: float = 1e-6, device="auto", n_features: int = 1024,
                  random_state: Optional[int] = None):
         super().__init__(random_state)
         _require_gpytorch()
@@ -88,6 +95,10 @@ class SparseGPRegressor(Regressor):
             raise ValueError("nu must be 0.5, 1.5 or 2.5 for the sparse GP.")
         self.num_inducing, self.nu, self.learning_rate = int(num_inducing), float(nu), float(learning_rate)
         self.epochs, self.batch_size, self.min_noise = int(epochs), int(batch_size), float(min_noise)
+        if int(n_features) < 1:
+            raise ValueError("n_features must be at least 1.")
+        self.n_features = int(n_features)
+        self._paths = {}
         self.device_option = device if isinstance(device, str) or device is None else str(device)
         warnings.warn("The sparse GP's accuracy depends on the number of inducing points (num_inducing); check it "
                       "against validation data.", EmulatorWarning, stacklevel=2)
@@ -100,7 +111,7 @@ class SparseGPRegressor(Regressor):
     def get_options(self):
         return {"num_inducing": self.num_inducing, "nu": self.nu, "learning_rate": self.learning_rate,
                 "epochs": self.epochs, "batch_size": self.batch_size, "min_noise": self.min_noise,
-                "device": self.device_option, "random_state": self.random_state}
+                "device": self.device_option, "n_features": self.n_features, "random_state": self.random_state}
 
     def _new_likelihood(self, gpytorch):
         likelihood = gpytorch.likelihoods.GaussianLikelihood(
@@ -113,6 +124,7 @@ class SparseGPRegressor(Regressor):
         rng = self._rng()
         seed = int(np.random.SeedSequence(self.random_state).generate_state(1)[0])
         self.models, self.likelihoods, self.inducing_counts = [], [], []
+        self._paths = {}
         devices = [self.device] if self.device.type == "cuda" else []
         with torch.random.fork_rng(devices=devices):
             torch.manual_seed(seed % (2 ** 63))
@@ -158,6 +170,66 @@ class SparseGPRegressor(Regressor):
                 variances.append(np.concatenate(out_var))
         return np.column_stack(means).astype(float), np.column_stack(variances).astype(float)
 
+    # Methodology [NR-43] (discussed): pathwise posterior samples, so realisations are coherent. See
+    #   docs/necessary_reading.md.
+    def _path_parts(self, k: int, seed: int, n_samples: int) -> dict:
+        """
+        Output k's realisations for this seed (cached): f~(x) = mu0 + g(x) +
+        k(x, Z) K_ZZ^-1 (L v - g(Z)), with v ~ q(v) = N(m, C C^T) the whitened
+        variational distribution (GPyTorch's VariationalStrategy is whitened:
+        K_ZZ = L L^T, with its jitter).
+        """
+        if not hasattr(self, "_paths"):
+            self._paths = {}
+        key = (seed, n_samples, k)
+        if key not in self._paths:
+            model = self.models[k]
+            strategy = model.variational_strategy
+            with torch.no_grad():
+                Z = strategy.inducing_points.detach().cpu().double().numpy()
+                q = strategy._variational_distribution
+                m = q.variational_mean.detach().cpu().double().numpy()
+                C = torch.tril(q.chol_variational_covar.detach()).cpu().double().numpy()
+                variance = float(model.covar_module.outputscale.detach().cpu())
+                lengthscale = model.covar_module.base_kernel.lengthscale.detach().cpu().double().numpy().ravel()
+                offset = float(model.mean_module.constant.detach().cpu())
+            jitter = float(strategy.jitter_val) if getattr(strategy, "jitter_val", None) is not None else 1e-4
+            nu = float(model.covar_module.base_kernel.nu)
+            omega, phase, weights, rng = pathwise.draw_parts(seed, k, Z.shape[1], nu, self.n_features, n_samples)
+            centres = Z / lengthscale
+            K = variance * pathwise.matern(pathwise.scaled_distance(centres, centres), nu) + jitter * np.eye(len(Z))
+            L = np.linalg.cholesky(K)
+
+            def solve(B):  # K_ZZ^-1 B
+                return np.linalg.solve(L.T, np.linalg.solve(L, B))
+
+            F_z = pathwise.features(centres, omega, phase, variance)
+            v = m[:, None] + C @ rng.standard_normal((len(Z), n_samples))
+            H = solve(L @ C)                                     # the inducing draws contribute |k H|^2
+            self._paths[key] = {
+                "omega": omega, "phase": phase, "weights": weights, "variance": variance,
+                "lengthscale": lengthscale, "nu": nu, "centres": centres, "offset": offset,
+                "coef": solve(L @ v - F_z @ weights), "mean_coef": solve(L @ m), "feature_solve": solve(F_z),
+                "inducing_matrix": H,
+            }
+        return self._paths[key]
+
+    def predict_samples(self, X, n_samples: int = 100, rng=None):
+        """
+        n_samples pathwise realisations of the variational posterior, shape
+        (n_samples, n, n_outputs): each one fixed function of the inputs (the
+        same seed gives the same functions in every call, whatever the batch),
+        with marginal variances equal to the predictive variances (see pathwise).
+        """
+        X = self._check_predict_input(X)
+        seed = int(np.random.default_rng(rng).integers(2 ** 62))
+        mean, var = self.predict_moments(X)
+        out = np.empty((int(n_samples), X.shape[0], len(self.models)))
+        for k in range(len(self.models)):
+            out[:, :, k] = pathwise.evaluate(X, self._path_parts(k, seed, int(n_samples)), mean[:, k],
+                                             np.sqrt(var[:, k]))
+        return out
+
     def _state_info(self):
         return {**Regressor._state_info(self), "inducing_counts": self.inducing_counts}
 
@@ -171,6 +243,7 @@ class SparseGPRegressor(Regressor):
         self._restore_shape(info)
         self.inducing_counts = [int(m) for m in info["inducing_counts"]]
         self.models, self.likelihoods = [], []
+        self._paths = {}
         for k, m in enumerate(self.inducing_counts):
             model = _build_model(gpytorch, torch.zeros(m, self.n_inputs), self.nu).to(self.device)
             model.load_state_dict(torch.load(os.path.join(directory, f"model_{k}.pt"),
